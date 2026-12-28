@@ -1,0 +1,64 @@
+name: "Fork QA: native MSVC installed KTX consumer"
+on:
+  push:
+    branches: ["qa/1344-msvc-installed-consumer"]
+permissions:
+  contents: read
+jobs:
+  installed-consumer:
+    if: github.repository == 'Pasukalu/KTX-Software'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      GIT_LFS_SKIP_SMUDGE: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 186a0b4a3a02f4c3606344f83c4e246033799a63
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: d61e8d76232fc826efeb8d5a0aa8b22d140d6473
+          path: fixed
+          persist-credentials: false
+      - name: Build Release DLLs; check independent Debug consumers using both CRTs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC x64 tools not found' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $env:CC='cl'
+          $env:CXX='cl'
+          function Checked([string]$command, [string[]]$arglist) {
+            & $command @arglist
+            if ($LASTEXITCODE -ne 0) { throw "$command failed ($LASTEXITCODE)" }
+          }
+          $tc = Join-Path $env:GITHUB_WORKSPACE 'fixed/tests/use-ktx/package'
+          foreach ($rev in @('base','fixed')) {
+            $src = Join-Path $env:GITHUB_WORKSPACE "$rev/lib"
+            $lib = Join-Path $env:RUNNER_TEMP "lib-$rev"
+            $prefix = Join-Path $env:RUNNER_TEMP "install-$rev"
+            Checked cmake @('-G','Ninja','-S',$src,'-B',$lib,'-DBUILD_SHARED_LIBS=ON','-DCMAKE_BUILD_TYPE=Release','-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL',"-DCMAKE_INSTALL_PREFIX=$prefix")
+            Checked cmake @('--build',$lib,'--parallel','4')
+            Checked cmake @('--install',$lib)
+            foreach ($crt in @('MD','MDd')) {
+              if ($rev -eq 'base' -and $crt -eq 'MDd') { continue }
+              $out = Join-Path $env:RUNNER_TEMP "consumer-$rev-$crt"
+              $runtime = if ($crt -eq 'MD') { 'MultiThreadedDLL' } else { 'MultiThreadedDebugDLL' }
+              Checked cmake @('-G','Ninja','-S',$tc,'-B',$out,'-DCMAKE_BUILD_TYPE=Debug',"-DCMAKE_MSVC_RUNTIME_LIBRARY=$runtime","-DKtx_DIR=$prefix/lib/cmake/ktx")
+              if ($rev -eq 'base') {
+                $log = (& cmake --build $out --verbose 2>&1 | Out-String)
+                $rc = $LASTEXITCODE
+                Write-Host $log
+                if ($rc -eq 0 -or $log -notmatch 'LNK2038' -or $log -notmatch '_ITERATOR_DEBUG_LEVEL') { throw 'Expected native MSVC STL ABI mismatch, not a success or unrelated failure' }
+              } else {
+                Checked cmake @('--build',$out,'--verbose')
+                Checked ctest @('--test-dir',$out,'-C','Debug','--output-on-failure')
+              }
+            }
+          }
